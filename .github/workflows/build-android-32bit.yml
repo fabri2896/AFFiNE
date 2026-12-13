@@ -1,0 +1,148 @@
+name: AFFiNE APK 32 bits
+
+# APK armeabi-v7a do AFFiNE mobile, direto no GitHub Actions.
+#
+# Baseado no job "build-android-app" do build-test.yml do proprio repo.
+# A diferenca para 32 bits sao tres linhas:
+#   1. AFFINE_ANDROID_NATIVE_TARGET=arm (o plugin rust-android-gradle
+#      traduz "arm" para armv7-linux-androideabi)
+#   2. o build.gradle mapeia so x86_64/arm64 para ABI; o CI ensina o
+#      mapeamento arm -> armeabi-v7a (sem tocar o repositorio)
+#   3. o alvo Rust instalado e armv7-linux-androideabi, nao aarch64
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Perfil do cargo (debug compila bem mais rapido)"
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+
+permissions:
+  contents: read
+
+concurrency:
+  group: affine-apk32-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AFFINE_ANDROID_NATIVE_TARGET: arm
+  PUBLIC_PATH: /
+
+jobs:
+  apk:
+    name: Build APK armv7 (${{ inputs.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      AFFINE_ANDROID_CARGO_PROFILE: ${{ inputs.profile }}
+
+    steps:
+      - name: Liberar espaco em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY" || true
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js
+        uses: ./.github/actions/setup-node
+        with:
+          extra-flags: workspaces focus @affine/monorepo @affine-tools/cli @affine/android
+          electron-install: false
+
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Setup Rust (alvo 32 bits)
+        uses: ./.github/actions/build-rust
+        with:
+          target: armv7-linux-androideabi
+          package: affine_mobile_native
+          no-build: "true"
+
+      - name: Ensinar o Gradle a mapear arm -> armeabi-v7a
+        run: |
+          G=packages/frontend/apps/android/App/app/build.gradle
+          sed -i "s|def nativeAbi = nativeTarget == 'x86_64' ? 'x86_64' : 'arm64-v8a'|def nativeAbi = nativeTarget == 'x86_64' ? 'x86_64' : (nativeTarget == 'arm' ? 'armeabi-v7a' : 'arm64-v8a')|" "$G"
+          echo "--- linhas nativeAbi/nativeTarget:"
+          grep -n "nativeTarget\|nativeAbi\|targets = \[" "$G"
+          grep -q "nativeTarget == 'arm'" "$G" \
+            || { echo "::error::patch do nativeAbi nao aplicou"; exit 1; }
+          echo "--- bloco cargo:"
+          grep -n -A10 "^cargo {" "$G"
+
+      - name: Build dos assets web do Android
+        run: yarn affine @affine/android build
+
+      - name: Firebase config de CI
+        run: |
+          cat > packages/frontend/apps/android/App/app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "1",
+              "project_id": "affine-ci",
+              "storage_bucket": "affine-ci.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:1:android:0000000000000000",
+                  "android_client_info": { "package_name": "app.affine.pro" }
+                },
+                "oauth_client": [],
+                "api_key": [ { "current_key": "ci-placeholder" } ],
+                "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
+          cat packages/frontend/apps/android/App/app/google-services.json | head -5
+
+      - name: Cap sync
+        run: yarn workspace @affine/android cap sync
+
+      - name: Build do APK
+        working-directory: packages/frontend/apps/android/App
+        run: |
+          echo "=== NDKs disponiveis ==="
+          ls "$ANDROID_HOME/ndk" || true
+          echo "=== build ==="
+          ./gradlew :app:assembleCanaryDebug --no-daemon --stacktrace
+
+      - name: Conferir APK gerado
+        run: |
+          find packages/frontend/apps/android/App -name "*.apk" -type f | head
+          APK=$(find packages/frontend/apps/android/App -name "*.apk" -type f | head -1)
+          test -n "$APK" || { echo "::error::nenhum APK encontrado"; exit 1; }
+          echo "APK: $APK"
+          ls -la "$APK"
+          echo "=== ABIs empacotadas ==="
+          unzip -l "$APK" | grep -oE "lib/[^/]+/" | sort -u || true
+          unzip -l "$APK" | grep -q "lib/armeabi-v7a/" \
+            || { echo "::error::APK sem armeabi-v7a"; exit 1; }
+          echo "OK: APK contem armeabi-v7a"
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: affine-apk-armv7-${{ inputs.profile }}
+          path: packages/frontend/apps/android/App/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
